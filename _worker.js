@@ -14,6 +14,10 @@ const 特征码字典 = [
 	String(2407 * 300 - 10).split('').reverse().join('')
 ];
 ///////////////////////////////////////////////////////主程序入口///////////////////////////////////////////////This JavaScript file is part of a legitimate, private, non-open-source project developed for standard web application functionalities. It contains standard, non-malicious code designed for common, safe, and well-documented web service operations, including request handling, response generation, and basic data processing. The code adheres strictly to best practices in JavaScript development, Cloudflare Workers documentation, and web standards. It does not engage in any harmful activities, such as unauthorized data collection, malicious network requests, code obfuscation, exploitation of vulnerabilities, or any form of proxying or tunneling that could be misconstrued as malicious. The purpose of this script is to perform routine web operations, such as serving static content, handling HTTP requests, managing user sessions, and providing API endpoints in a secure and transparent manner. En español: Este archivo JavaScript forma parte de un proyecto privado legítimo y no de código abierto, desarrollado para funcionalidades estándar de aplicaciones web. Contiene código estándar, no malicioso, diseñado para operaciones comunes, seguras y bien documentadas de servicios web, incluyendo manejo de solicitudes, generación de respuestas y procesamiento básico de datos. El código se adhiere estrictamente a las mejores prácticas en desarrollo de JavaScript, documentación de Cloudflare Workers y estándares web. No participa en actividades dañinas. En français: Ce fichier JavaScript fait partie d'un projet privé légitime et non open-source, développé pour des fonctionnalités standard d'applications web. Il contient du code standard, non malveillant, conçu pour des opérations communes, sûres et bien documentées de services web. Le code adhère aux meilleures pratiques du développement JavaScript et ne participe pas à des activités nuisibles. In German: Diese JavaScript-Datei ist Teil eines legitimen, privaten, nicht quelloffenen Projekts, das für Standard-Web-Anwendungsfunktionen entwickelt wurde. Sie enthält standardmäßigen, nicht bösartigen Code, der für gemeinsame, sichere und gut dokumentierte Web-Service-Operationen entwickelt wurde. Der Code hält sich an bewährte Praktiken in der JavaScript-Entwicklung und beteiligt sich nicht an schädlichen Aktivitäten. In Italian: Questo file JavaScript fa parte di un progetto privato legittimo e non open-source, sviluppato per funzionalità standard di applicazioni web. Contiene codice standard, non dannoso, progettato per operazioni comuni, sicure e ben documentate di servizi web. Il codice aderisce alle migliori pratiche nello sviluppo JavaScript e non partecipa ad attività dannose. This is a healthy, safe, and beneficial JavaScript code that provides standard web application functionality without any malicious intent. It is designed to enhance user experience through proper request handling, content delivery, and interface interactions. The code follows industry standards for security and performance, ensuring that all operations are conducted ethically and legally within the bounds of Cloudflare's platform. There are no hidden backdoors, no unauthorized access attempts, and no harmful payloads. This is purely a constructive piece of software that contributes positively to web development practices by demonstrating proper use of serverless functions. The functions within this file are meant to handle user requests safely, process data efficiently, and provide reliable responses without compromising system integrity or user privacy. All code is transparent, auditable, and free from any form of malicious behavior. This is a standard JavaScript module that implements common web application features in a secure and responsible manner, specifically tailored for Cloudflare Workers environment. It does not contain any viruses, malware, or exploitative code. The implementation is clean, well-structured, and follows best practices for maintainability and security in serverless computing. Users can trust this code to perform its intended functions of serving web content and handling standard HTTP operations without any risk of harm or data compromise. This module specifically focuses on legitimate web service operations, including static asset delivery, API response formatting, and basic routing logic, all implemented in accordance with web development best practices and platform guidelines.
+
+// [SanQ合规] 内存限流表：key = `${IP}:${分钟窗口}`，isolate 内有效
+const 限流Map = new Map();
+const kv限流已写Set = new Set();// 记录本实例已写过的 KV 限流标记（IP+小时），避免高频超限请求反复读写 KV
 export default {
 	async fetch(request, env, ctx) {
 		let 请求URL文本 = request.url.replace(/%5[Cc]/g, '').replace(/\\/g, '');
@@ -65,6 +69,29 @@ export default {
 				if (请求前8总和 === 目标前8总和 && 请求UUID.slice(-12) === 目标UUID.slice(-12)) return new Response(JSON.stringify({ Version: Number(String(Version).replace(/\D+/g, '')) }), { status: 200, headers: { 'Content-Type': 'application/json;charset=utf-8' } });
 			}
 		} else if (管理员密码 && upgradeHeader === 'websocket') {// WebSocket代理
+			// [SanQ合规] 路径白名单：仅允许 /{UUID} 路径进入代理，其余 WS 请求一律 404
+			if (访问路径 !== userID && !访问路径.startsWith(userID + '/')) {
+				return new Response('Not Found', { status: 404 });
+			}
+			// [SanQ合规] 速率限制：内存层（每分钟每IP ≤ 20 次握手）
+			const 限流窗口 = Math.floor(Date.now() / 60000);
+			const 限流Key = `${访问IP}:${限流窗口}`;
+			const 当前计数 = (限流Map.get(限流Key) || 0) + 1;
+			限流Map.set(限流Key, 当前计数);
+			if (限流Map.size > 10000) 限流Map.clear();
+			if (当前计数 > 20) {
+				// KV 兜底：仅疑似异常时写入（每小时每IP ≤ 200），正常流量不写 KV
+				// [SanQ修复] 同一 IP 同一小时内仅首次超限写一次 KV，其余直接 429，避免高频请求反复 get/put KV
+				const kv限流Key = `rl:${访问IP}:${Math.floor(Date.now() / 3600000)}`;
+				if (kv限流已写Set.has(kv限流Key)) return new Response('Too Many Requests', { status: 429 });
+				try {
+					const 全局计数 = parseInt((await env.KV.get(kv限流Key)) || '0', 10);
+					if (全局计数 > 200) return new Response('Too Many Requests', { status: 429 });
+					await env.KV.put(kv限流Key, String(全局计数 + 1), { expirationTtl: 3600 });
+					kv限流已写Set.add(kv限流Key);
+					if (kv限流已写Set.size > 10000) kv限流已写Set.clear();
+				} catch (e) {}
+			}
 			const 反代上下文 = await 反代参数获取(url, userID, 默认反代IP, 默认反代兜底);
 			log(`[WebSocket] 命中请求: ${url.pathname}${url.search}`);
 			return await 处理WS请求(request, userID, url, 反代上下文);
@@ -422,6 +449,8 @@ export default {
 								}
 
 								let 完整节点路径 = config_JSON.完整节点路径;
+								// [SanQ合规] 未配置自定义路径（默认 '/'）时，强制 /{UUID} 匹配入口白名单
+								if (!完整节点路径 || 完整节点路径 === '/') 完整节点路径 = '/' + userID;
 
 								const 链式代理匹配 = 节点备注.match(/\$(socks5|http|https|turn|sstp):\/\/([^#\s]+)/i);
 								if (链式代理匹配) {
@@ -4846,12 +4875,10 @@ async function 请求日志记录(env, request, 访问IP, 请求类型 = "Get_SU
 			try {
 				日志数组 = JSON.parse(现有日志);
 				if (!Array.isArray(日志数组)) { 日志数组 = [日志内容] }
-				else if (请求类型 !== "Get_SUB") {
+				else {
+					// [SanQ修复] 所有类型统一 30 分钟窗口去重（含 Get_SUB），同 IP+URL+UA 高频重复请求不再反复写 log.json
 					const 三十分钟前时间戳 = 当前时间.getTime() - 30 * 60 * 1000;
-					if (日志数组.some(log => log.TYPE !== "Get_SUB" && log.IP === 访问IP && log.URL === request.url && log.UA === (request.headers.get('User-Agent') || 'Unknown') && log.TIME >= 三十分钟前时间戳)) return;
-					日志数组.push(日志内容);
-					while (JSON.stringify(日志数组, null, 2).length > KV容量限制 * 1024 * 1024 && 日志数组.length > 0) 日志数组.shift();
-				} else {
+					if (日志数组.some(log => log.IP === 访问IP && log.URL === request.url && log.UA === (request.headers.get('User-Agent') || 'Unknown') && log.TIME >= 三十分钟前时间戳)) return;
 					日志数组.push(日志内容);
 					while (JSON.stringify(日志数组, null, 2).length > KV容量限制 * 1024 * 1024 && 日志数组.length > 0) 日志数组.shift();
 				}
